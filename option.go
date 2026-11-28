@@ -6,19 +6,23 @@ type Option func(*Config)
 
 func WithConfigPath(configPath string) Option {
 	return func(config *Config) {
+		config.mu.Lock()
+		defer config.mu.Unlock()
 		config.configPath = configPath
 	}
 }
 
 func WithDefaultConfigType(configType string) Option {
 	return func(config *Config) {
+		config.mu.Lock()
+		defer config.mu.Unlock()
 		config.defaultConfigType = configType
 	}
 }
 
 func WithNotification(notifications ...Notification) Option {
 	return func(config *Config) {
-		config.notifications = append(config.notifications, notifications...)
+		config.RegisterNotification(notifications...)
 	}
 }
 
@@ -36,6 +40,8 @@ func WithAllowEmptyEnv(allowEmptyEnv bool) Option {
 
 func WithDecoderConfigOptions(options ...viper.DecoderConfigOption) Option {
 	return func(config *Config) {
+		config.mu.Lock()
+		defer config.mu.Unlock()
 		config.decoderConfigOptions = append(config.decoderConfigOptions, options...)
 	}
 }

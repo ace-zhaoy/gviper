@@ -1,13 +1,18 @@
 package gviper
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/ace-zhaoy/errors"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
-	"os"
-	"path/filepath"
-	"testing"
-	"time"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDefault(t *testing.T) {
@@ -85,29 +90,30 @@ func TestConfig_AllowEmptyEnv(t *testing.T) {
 }
 
 func TestConfig_Register(t *testing.T) {
-	config := NewConfig("/test/path", "config1")
+	dir := t.TempDir()
+	config := NewConfig(dir, "config1")
 	config.Register("config2")
 	config.Register("config3.json")
-	wants := []configParam{
+	wants := []struct{ configName, configType, configFile string }{
 		{
 			configName: "config1",
 			configType: "yaml",
-			configFile: "/test/path/config1.yaml",
+			configFile: filepath.Join(dir, "config1.yaml"),
 		},
 		{
 			configName: "config2",
 			configType: "yaml",
-			configFile: "/test/path/config2.yaml",
+			configFile: filepath.Join(dir, "config2.yaml"),
 		},
 		{
 			configName: "config3",
 			configType: "json",
-			configFile: "/test/path/config3.json",
+			configFile: filepath.Join(dir, "config3.json"),
 		},
 	}
 
 	if len(config.configs) != len(wants) {
-		t.Errorf("Expected %d configs, got %d", len(wants), len(config.configs))
+		t.Fatalf("Expected %d configs, got %d", len(wants), len(config.configs))
 	}
 
 	for i, want := range wants {
@@ -237,265 +243,341 @@ func TestConfig_Load(t *testing.T) {
 }
 
 func TestConfig_Load_error(t *testing.T) {
-	config := NewConfig(".", "server", "log.toml")
+	config := NewConfig(t.TempDir(), "server", "log.toml")
+	var notified error
+	config.RegisterNotification(notificationFunc(func(name string, err error) {
+		assert.Equal(t, "server", name)
+		notified = err
+	}))
 	err := config.Load()
-	assert.Error(t, err)
+	require.Error(t, err)
+	assert.Equal(t, err, notified)
+	assert.True(t, errors.Is(err, errors.NewWithMessage("read config [server] error")))
+}
+
+func writeConfig(t *testing.T, filename, contents string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filename, []byte(contents), 0644))
+}
+
+func replaceConfig(t *testing.T, filename, contents string) {
+	t.Helper()
+	tmp := filename + ".tmp"
+	writeConfig(t, tmp, contents)
+	deadline := time.Now().Add(time.Second)
+	for {
+		err := os.Rename(tmp, filename)
+		if runtime.GOOS != "windows" || !os.IsPermission(err) || time.Now().After(deadline) {
+			require.NoError(t, err)
+			return
+		}
+		// Windows can deny replacement while the watcher is reading the old file.
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func eventually(t *testing.T, condition func() bool) {
+	t.Helper()
+	require.Eventually(t, condition, 5*time.Second, 5*time.Millisecond)
 }
 
 func TestConfig_Watch(t *testing.T) {
 	d := t.TempDir()
-	t.Logf("tmpdir: %s", d)
-	serverConfigFile := filepath.Join(d, "server.yaml")
-	err := os.WriteFile(serverConfigFile, []byte("name: gviper"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create server.yaml: %v", err)
-	}
-	logConfigFile := filepath.Join(d, "log.toml")
-	err = os.WriteFile(logConfigFile, []byte("type = \"console\"\nlevel = \"ACCESS\""), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create log.toml: %v", err)
-	}
+	serverFile := filepath.Join(d, "server.yaml")
+	logFile := filepath.Join(d, "log.toml")
+	writeConfig(t, serverFile, "name: gviper")
+	writeConfig(t, logFile, `level = "ACCESS"`)
 
 	config := NewConfig(d, "server", "log.toml")
-	err = config.Load()
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
+	require.NoError(t, config.Load())
 	config.Watch()
+	t.Cleanup(config.StopWatching)
+	first := config.find("server").watch
+	config.Watch()
+	require.NotNil(t, first)
+	assert.Same(t, first, config.find("server").watch)
 
-	assert.Equal(t, "gviper", config.Get("server.name"))
-	assert.Equal(t, nil, config.Get("server.env"))
-	assert.Equal(t, "ACCESS", config.Get("log.level"))
-	assert.Equal(t, nil, config.Get("log.rotate"))
-
-	f1, err := os.OpenFile(serverConfigFile, os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		t.Fatalf("Failed to open server.yaml: %v", err)
-	}
-	_, err = f1.WriteString("\nenv: test")
-	if err != nil {
-		t.Fatalf("Failed to write to server.yaml: %v", err)
-	}
-	_ = f1.Close()
-
-	f2, err := os.OpenFile(logConfigFile, os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		t.Fatalf("Failed to open log.toml: %v", err)
-	}
-	_, err = f2.WriteString("\nrotate = 1")
-	if err != nil {
-		t.Fatalf("Failed to write to log.toml: %v", err)
-	}
-	_ = f2.Close()
-	time.Sleep(10 * time.Millisecond)
-
-	assert.Equal(t, "gviper", config.Get("server.name"))
-	assert.Equal(t, "test", config.Get("server.env"))
-	assert.Equal(t, "ACCESS", config.Get("log.level"))
-	assert.Equal(t, int64(1), config.Get("log.rotate"))
+	replaceConfig(t, serverFile, "name: gviper\nenv: test")
+	replaceConfig(t, logFile, "level = \"ACCESS\"\nrotate = 1")
+	eventually(t, func() bool {
+		return config.GetString("server.env") == "test" && config.DefaultInt("log.rotate", -1) == 1
+	})
+	assert.Equal(t, "gviper", config.GetString("server.name"))
+	assert.Equal(t, "ACCESS", config.GetString("log.level"))
 }
 
 func TestConfig_OnChange(t *testing.T) {
 	d := t.TempDir()
-	t.Logf("tmpdir: %s", d)
-	serverConfigFile := filepath.Join(d, "server.yaml")
-	err := os.WriteFile(serverConfigFile, []byte("name: gviper"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create server.yaml: %v", err)
-	}
-
-	ch := make(chan any, 1)
+	filename := filepath.Join(d, "server.yaml")
+	writeConfig(t, filename, "env: first")
+	var latest atomic.Value
 	config := NewConfig(d)
 	config.OnChange("server", func(v *viper.Viper) error {
-		ch <- v.Get("env")
+		latest.Store([2]string{v.GetString("env"), config.GetString("server.env")})
 		return nil
 	})
-	err = config.Load()
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
+	require.NoError(t, config.Load())
+	assert.Equal(t, [2]string{"first", "first"}, latest.Load())
 	config.Watch()
+	t.Cleanup(config.StopWatching)
 
-	f1, err := os.OpenFile(serverConfigFile, os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		t.Fatalf("Failed to open server.yaml: %v", err)
-	}
-	_, err = f1.WriteString("\nenv: test")
-	if err != nil {
-		t.Fatalf("Failed to write to server.yaml: %v", err)
-	}
-	_ = f1.Close()
-
-	v := <-ch
-	t.Logf("load success")
-	assert.Equal(t, nil, v)
-
-	v = <-ch
-	t.Logf("change success")
-	assert.Equal(t, "test", v)
-	close(ch)
+	replaceConfig(t, filename, "env: second")
+	eventually(t, func() bool { return latest.Load() == [2]string{"second", "second"} })
 }
 
 func TestConfig_Bind(t *testing.T) {
-	d := t.TempDir()
-	t.Logf("tmpdir: %s", d)
-	serverConfigFile := filepath.Join(d, "server.yaml")
-	err := os.WriteFile(serverConfigFile, []byte("name: gviper"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create server.yaml: %v", err)
+	type server struct {
+		Name string `json:"app_name" yaml:"service"`
 	}
-
-	type MyServer struct {
-		Name string `json:"name"`
-		Env  string `json:"env"`
+	for _, key := range []string{"app_name", "service"} {
+		t.Run(key, func(t *testing.T) {
+			d := t.TempDir()
+			filename := filepath.Join(d, "server.yaml")
+			writeConfig(t, filename, key+": first")
+			config := NewConfig(d)
+			var bound server
+			if key == "app_name" {
+				config.Bind("server", &bound)
+			} else {
+				config.BindWithTag("server", &bound, "yaml")
+			}
+			var latest atomic.Value
+			config.OnChange("server", func(*viper.Viper) error {
+				latest.Store(bound)
+				return nil
+			})
+			require.NoError(t, config.Load())
+			assert.Equal(t, server{"first"}, bound)
+			config.Watch()
+			t.Cleanup(config.StopWatching)
+			replaceConfig(t, filename, key+": second")
+			eventually(t, func() bool { return latest.Load() == (server{"second"}) })
+		})
 	}
-	var myServer MyServer
-
-	config := NewConfig(d)
-	config.Bind("server", &myServer)
-	err = config.Load()
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
-	config.Watch()
-
-	assert.Equal(t, MyServer{
-		Name: "gviper",
-		Env:  "",
-	}, myServer)
-
-	f1, err := os.OpenFile(serverConfigFile, os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		t.Fatalf("Failed to open server.yaml: %v", err)
-	}
-	_, err = f1.WriteString("\nenv: test")
-	if err != nil {
-		t.Fatalf("Failed to write to server.yaml: %v", err)
-	}
-	_ = f1.Close()
-
-	time.Sleep(10 * time.Millisecond)
-	assert.Equal(t, MyServer{
-		Name: "gviper",
-		Env:  "test",
-	}, myServer)
 }
 
-func TestConfig_BindWithTag(t *testing.T) {
-	d := t.TempDir()
-	t.Logf("tmpdir: %s", d)
-	serverConfigFile := filepath.Join(d, "server.yaml")
-	err := os.WriteFile(serverConfigFile, []byte("name: gviper"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create server.yaml: %v", err)
+type notificationFunc func(string, error)
+
+func (f notificationFunc) Notify(name string, err error) { f(name, err) }
+
+func TestConfig_ReloadBinding(t *testing.T) {
+	type endpoint struct{ Host string }
+	type settings struct {
+		Endpoint *endpoint
+		Labels   map[string]string
+		Ports    []int
+		Limit    int
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "app.json")
+	bound := settings{&endpoint{"default"}, map[string]string{"base": "on"}, []int{80}, 1}
+	cfg := NewConfig(dir)
+	calls := 0
+	cfg.BindAndListen("app.json", &bound, func(*viper.Viper) error {
+		calls++
+		return nil
+	})
+
+	writeConfig(t, file, `{"endpoint":{"host":"live"},"labels":{"live":"yes"},"ports":[443],"limit":2}`)
+	require.NoError(t, cfg.Load())
+	want := settings{&endpoint{"live"}, map[string]string{"base": "on", "live": "yes"}, []int{443}, 2}
+	require.Equal(t, want, bound)
+	previous := bound
+
+	for _, invalid := range []string{
+		`{"limit":`,
+		`{"endpoint":{"host":"bad"},"labels":{"bad":"yes"},"ports":[22],"limit":"oops"}`,
+	} {
+		writeConfig(t, file, invalid)
+		require.Error(t, cfg.Load())
+		assert.Equal(t, want, bound)
+		assert.Equal(t, "live", cfg.GetString("app.endpoint.host"))
+		assert.False(t, cfg.Has("app.labels.bad"))
+		assert.Equal(t, 1, calls)
 	}
 
-	type MyServer struct {
-		Name string `yaml:"name"`
-		Env  string `yaml:"env"`
-	}
-	var myServer MyServer
-
-	config := NewConfig(d)
-	config.BindWithTag("server", &myServer, "yaml")
-	err = config.Load()
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
-	config.Watch()
-
-	assert.Equal(t, MyServer{
-		Name: "gviper",
-		Env:  "",
-	}, myServer)
-
-	f1, err := os.OpenFile(serverConfigFile, os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		t.Fatalf("Failed to open server.yaml: %v", err)
-	}
-	_, err = f1.WriteString("\nenv: test")
-	if err != nil {
-		t.Fatalf("Failed to write to server.yaml: %v", err)
-	}
-	_ = f1.Close()
-
-	time.Sleep(10 * time.Millisecond)
-	assert.Equal(t, MyServer{
-		Name: "gviper",
-		Env:  "test",
-	}, myServer)
+	writeConfig(t, file, `{}`)
+	require.NoError(t, cfg.Load())
+	assert.Equal(t, settings{&endpoint{"default"}, map[string]string{"base": "on"}, []int{80}, 1}, bound)
+	assert.False(t, cfg.Has("app.limit"))
+	assert.Equal(t, want, previous)
+	assert.Equal(t, 2, calls)
 }
 
-type MyNotification struct {
-	configName string
-	err        error
+func TestConfig_LoadListenerError(t *testing.T) {
+	dir := t.TempDir()
+	writeConfig(t, filepath.Join(dir, "server.yaml"), "port: 443")
+	cfg := NewConfig(dir)
+	var bound struct{ Port int }
+	cause := errors.NewWithMessage("listener failed")
+	cfg.BindAndListen("server", &bound, func(*viper.Viper) error { return cause })
+	var notified error
+	cfg.RegisterNotification(notificationFunc(func(name string, err error) {
+		assert.Equal(t, "server", name)
+		notified = err
+	}))
+	err := cfg.Load()
+	require.ErrorIs(t, err, cause)
+	assert.Equal(t, err, notified)
+	assert.Equal(t, 443, bound.Port)
+	assert.Equal(t, 443, cfg.GetInt("server.port"))
 }
 
-func (m *MyNotification) Notify(configName string, err error) {
-	m.configName = configName
-	m.err = err
+func TestConfig_ReloadWithReaders(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "app.primary.yaml")
+	writeConfig(t, file, "name: before")
+	writeConfig(t, filepath.Join(dir, "app.replica.yaml"), "name: replica")
+	cfg := NewConfig(dir, "app.primary.yaml", "app.replica.yaml")
+	require.NoError(t, cfg.Load())
+	before := cfg.Sub("app")
+	require.NotNil(t, before)
+
+	var readers sync.WaitGroup
+	stop := make(chan struct{})
+	defer func() { close(stop); readers.Wait() }()
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					cfg.AllSettings()
+					cfg.DefaultString("app.primary.name", "")
+					before.GetString("primary.name")
+				}
+			}
+		}()
+	}
+	writeConfig(t, file, "name: after")
+	for i := 0; i < 5; i++ {
+		require.NoError(t, cfg.Load())
+	}
+	assert.Equal(t, "after", cfg.GetString("app.primary.name"))
+	assert.Equal(t, "before", before.GetString("primary.name"))
+}
+
+func TestConfig_WatchLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(dir))
+	t.Cleanup(func() { require.NoError(t, os.Chdir(cwd)) })
+
+	cfg := NewConfig(".", filepath.Join("nested", "server.yaml"))
+	notices := make(chan error, 1)
+	cfg.RegisterNotification(notificationFunc(func(_ string, err error) {
+		select {
+		case notices <- err:
+		default:
+		}
+	}))
+	expectNotice := func(message string) {
+		t.Helper()
+		select {
+		case err := <-notices:
+			require.True(t, errors.Is(err, errors.NewWithMessage(message)), "got: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no notification for %s", message)
+		}
+	}
+	cfg.Watch()
+	t.Cleanup(cfg.StopWatching)
+	expectNotice("watch config [server] failed")
+
+	require.NoError(t, os.Mkdir("nested", 0755))
+	file := filepath.Join("nested", "server.yaml")
+	writeConfig(t, file, "port: 80")
+	require.NoError(t, cfg.Load())
+	cfg.Watch()
+	require.NoError(t, os.Remove(file))
+	expectNotice("read config [server] error")
+	assert.Equal(t, 80, cfg.GetInt("server.port"))
+	replaceConfig(t, file, "port: 443")
+	eventually(t, func() bool { return cfg.GetInt("server.port") == 443 })
+
+	cfg.StopWatching()
+	replaceConfig(t, file, "port: 8080")
+	assert.Equal(t, 443, cfg.GetInt("server.port"))
+	cfg.Watch()
+	replaceConfig(t, file, "port: 9000")
+	eventually(t, func() bool { return cfg.GetInt("server.port") == 9000 })
+}
+
+func TestConfig_StopWatchingWaitsForListener(t *testing.T) {
+	dir := t.TempDir()
+	cfg := NewConfig(dir)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	cfg.OnChange("server", func(*viper.Viper) error {
+		once.Do(func() { close(entered) })
+		<-release
+		return nil
+	})
+	cfg.Watch()
+	t.Cleanup(cfg.StopWatching)
+	var unblock sync.Once
+	resume := func() { unblock.Do(func() { close(release) }) }
+	t.Cleanup(resume)
+	replaceConfig(t, filepath.Join(dir, "server.yaml"), "port: 80")
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener did not start")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		cfg.StopWatching()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("StopWatching returned while the listener was blocked")
+	case <-time.After(50 * time.Millisecond):
+	}
+	resume()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopWatching did not return after the listener completed")
+	}
 }
 
 func TestConfig_Watch_RegisterNotification(t *testing.T) {
 	d := t.TempDir()
-	t.Logf("tmpdir: %s", d)
-	serverConfigFile := filepath.Join(d, "server.yaml")
-	err := os.WriteFile(serverConfigFile, []byte("name: gviper"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to create server.yaml: %v", err)
+	filename := filepath.Join(d, "server.yaml")
+	writeConfig(t, filename, "port: 80")
+	var bound struct{ Port int }
+	type notice struct {
+		name string
+		err  error
 	}
-
-	type MyServer struct {
-		Name string `json:"name"`
-		Env  string `json:"env"`
-		Port int64  `json:"port"`
-	}
-	var myServer MyServer
-	myNotification := &MyNotification{}
-
+	var latest atomic.Value
 	config := NewConfig(d)
-	config.Bind("server", &myServer)
-	config.RegisterNotification(myNotification)
-	err = config.Load()
-	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
-	}
+	config.Bind("server", &bound)
+	config.RegisterNotification(notificationFunc(func(name string, err error) {
+		latest.Store(notice{name, err})
+	}))
+	require.NoError(t, config.Load())
+	require.Nil(t, latest.Load())
 	config.Watch()
-	assert.Equal(t, "", myNotification.configName)
-	assert.Equal(t, nil, myNotification.err)
-	assert.Equal(t, false, errors.Is(myNotification.err, errors.NewWithMessage("read config [%s] error", "server")))
-	assert.Equal(t, false, errors.Is(myNotification.err, errors.NewWithMessage("unmarshal config [%s] failed", "server")))
-
-	f2, err := os.OpenFile(serverConfigFile, os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		t.Fatalf("Failed to open server.yaml: %v", err)
+	t.Cleanup(config.StopWatching)
+	for _, tt := range []struct{ contents, message string }{
+		{"port: noport", "unmarshal config [server] failed"},
+		{"port: [", "read config [server] error"},
+	} {
+		replaceConfig(t, filename, tt.contents)
+		eventually(t, func() bool {
+			n, ok := latest.Load().(notice)
+			return ok && n.name == "server" && errors.Is(n.err, errors.NewWithMessage(tt.message))
+		})
+		assert.Equal(t, 80, config.GetInt("server.port"))
 	}
-	_, err = f2.WriteString("\nport: noport")
-	if err != nil {
-		t.Fatalf("Failed to write to server.yaml: %v", err)
-	}
-	_ = f2.Close()
-	time.Sleep(10 * time.Millisecond)
-
-	assert.Equal(t, "server", myNotification.configName)
-	assert.Equal(t, true, errors.Is(myNotification.err, errors.NewWithMessage("unmarshal config [%s] failed", "server")))
-
-	myNotification.configName = ""
-	myNotification.err = nil
-
-	f1, err := os.OpenFile(serverConfigFile, os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		t.Fatalf("Failed to open server.yaml: %v", err)
-	}
-	_, err = f1.WriteString("env: test")
-	if err != nil {
-		t.Fatalf("Failed to write to server.yaml: %v", err)
-	}
-	_ = f1.Close()
-	time.Sleep(10 * time.Millisecond)
-
-	assert.Equal(t, "server", myNotification.configName)
-	assert.Equal(t, true, errors.Is(myNotification.err, errors.NewWithMessage("read config [%s] error", "server")))
+	replaceConfig(t, filename, "port: 443")
+	eventually(t, func() bool { return config.GetInt("server.port") == 443 })
 }
 
 func TestConfig_find(t *testing.T) {
